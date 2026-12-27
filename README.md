@@ -134,6 +134,10 @@ Contributions are welcome. Open an issue to report a bug or suggest a feature, o
 
 The application code is in `src/grok_game_helper/`, and tests are in `tests/`. Keep changes focused, add or update tests where appropriate, and check your changes for personal information and secrets before opening a pull request.
 
+## Support
+
+If you find GrokGameHelper useful and want to support development, you can [Buy Me a Coffee](https://buymeacoffee.com/y6qukvf).
+
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE).

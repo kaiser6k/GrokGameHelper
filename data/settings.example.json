@@ -1,0 +1,10 @@
+{
+  "webhook_url": "",
+  "webhook_secret": "",
+  "bridge_port": 8770,
+  "bind_host": "YOUR_TAILSCALE_IP",
+  "bridge_token": "CHANGE_ME_BRIDGE_TOKEN",
+  "overlay_timeout_sec": 15,
+  "ask_before_acting": false,
+  "tray_hint_shown": false
+}

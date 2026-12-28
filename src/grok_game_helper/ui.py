@@ -144,8 +144,7 @@ class CompanionApp:
             self.hide_to_tray()
 
     def _ask_from_tray(self) -> None:
-        self.show_window()
-        self.ask_for_help()
+        self._ask_and_raise_window()
 
     def _on_unmap(self, event) -> None:
         if self._quitting or event.widget is not self.root:
@@ -403,19 +402,37 @@ class CompanionApp:
     def _question_text(self) -> str:
         return self.question.get("1.0", "end").strip()
 
-    def ask_for_help(self) -> None:
+    def ask_for_help(self, snapshot: dict | None = None) -> None:
         question = self._question_text()
         self.help_var.set("Taking a picture of the screen…")
 
         def work() -> None:
-            result = self.runtime.ask_for_help(question)
+            result = self.runtime.ask_for_help(question, snapshot=snapshot)
+            self.root.after(0, lambda: self.help_var.set(result["message"]))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ask_and_raise_window(self) -> None:
+        """Capture the game first, then bring the helper window to the front."""
+        question = self._question_text()
+        self.help_var.set("Taking a picture of the screen…")
+
+        def work() -> None:
+            try:
+                snapshot = self.runtime.capture_help_snapshot()
+            except Exception:
+                snapshot = None
+            self.root.after(0, self.show_window)
+            if snapshot is None:
+                self.root.after(0, lambda: self.help_var.set("Could not take a picture of the screen."))
+                return
+            result = self.runtime.ask_for_help(question, snapshot=snapshot)
             self.root.after(0, lambda: self.help_var.set(result["message"]))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _ask_from_hotkey(self) -> None:
-        self.show_window()
-        self.ask_for_help()
+        self._ask_and_raise_window()
 
     def speak_question(self) -> None:
         self.question.focus_set()
@@ -486,6 +503,12 @@ class CompanionApp:
         self._quitting = True
         self.runtime.emergency_stop()
         self.hotkeys.stop()
+        try:
+            from grok_game_helper.webhook import close_http_client
+
+            close_http_client()
+        except Exception:
+            pass
         if self.tray is not None:
             self.tray.stop()
         self.root.destroy()

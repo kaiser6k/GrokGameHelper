@@ -113,6 +113,30 @@ Grok Bot can then reach `http://YOUR_TAILSCALE_IP:8770`. Every request to the he
 | `ask_before_acting` | Require confirmation before Control Mode actions run. |
 | `tray_hint_shown` | Whether the first-time tray notification has been shown. |
 
+## Help request webhook payload
+
+**Ask for Help** (the button, `Ctrl+Shift+G`, or the tray menu) takes a screenshot, shrinks it to at most 1280 pixels wide, saves it as a JPEG (quality 80), and sends it to `webhook_url` as JSON:
+
+```json
+{
+  "source": "grok-game-helper",
+  "question": "Where is the chest?",
+  "screenshot_base64": "<base64 JPEG>",
+  "screenshot_mime_type": "image/jpeg",
+  "screenshot_jpeg_base64": "<same base64 JPEG>",
+  "screenshot_png_base64": "<same base64 JPEG, legacy field name>",
+  "status": { "mode": "coach", "active_window_title": "..." }
+}
+```
+
+- Read the image from `screenshot_base64` and its type from `screenshot_mime_type` (`image/jpeg`).
+- `screenshot_jpeg_base64` holds the same data.
+- `screenshot_png_base64` is kept so older receivers that look for that name still find the screenshot. It now contains JPEG data, not PNG, so do not assume the bytes are a PNG. Check `screenshot_mime_type` or the image header.
+- `Ctrl+Shift+G` and the tray menu take the screenshot and read the active window title before the helper window comes to the front, so the helper window does not cover the game.
+- If no webhook is set, or sending fails, the picture is saved in `data/captures/` as a `.jpg` file.
+
+`GET /screenshot` still returns PNG by default. Add `format=jpeg` and/or `max_width=1280` for a smaller, faster image. The helper now resizes and encodes the screenshot in one step.
+
 Never commit `data/settings.json`, your tokens, or your screenshots. These files are excluded by `.gitignore`. Do not forward port `8770` to the public internet.
 
 ## Contributing

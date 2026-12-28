@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Any, Callable
 
 from grok_game_helper.actions import ActionError, ActionRunner
-from grok_game_helper.capture import Capturer, ScreenCapturer, png_to_jpeg, to_base64
+from grok_game_helper.capture import (
+    HELP_MAX_WIDTH,
+    Capturer,
+    ScreenCapturer,
+    encode_image,
+    normalize_image_format,
+    to_base64,
+)
 from grok_game_helper.config import load_settings, save_settings
 from grok_game_helper.coords import ScreenSize
 from grok_game_helper.input_backend import InputBackend, create_input_backend
@@ -88,11 +96,18 @@ class HelperRuntime:
         target: str = "screen",
         image_format: str = "png",
     ) -> tuple[bytes, str]:
-        png = self.capturer.capture_png(max_width=max_width, target=target)
-        fmt = (image_format or "png").lower()
-        if fmt in {"jpg", "jpeg"}:
-            return png_to_jpeg(png), "image/jpeg"
-        return png, "image/png"
+        fmt = normalize_image_format(image_format)
+        # Capturers that can encode directly do it in one pass from the raw grab.
+        direct = getattr(self.capturer, "capture_image", None)
+        if callable(direct):
+            return direct(max_width=max_width, target=target, image_format=fmt)
+        # Older capturers only return PNG bytes; decode once and encode the result.
+        from PIL import Image
+
+        png = self.capturer.capture_png(max_width=None, target=target)
+        image = Image.open(io.BytesIO(png))
+        image.load()
+        return encode_image(image, image_format=fmt, max_width=max_width)
 
     def capture_json(
         self,
@@ -178,14 +193,29 @@ class HelperRuntime:
         self.state.set_ask_before_acting(bool(self.settings["ask_before_acting"]))
         return self.settings
 
-    def ask_for_help(self, question: str) -> dict[str, Any]:
-        png = self.capturer.capture_png()
+    def capture_help_snapshot(self) -> dict[str, Any]:
+        """Grab a small JPEG of the screen and the status (including the active window title).
+
+        Call this before showing the helper window so the window cannot cover the
+        game or become the active window.
+        """
+        data, media = self.capture_image(
+            max_width=HELP_MAX_WIDTH,
+            target="screen",
+            image_format="jpeg",
+        )
+        return {"image_bytes": data, "media_type": media, "status": self.status_payload()}
+
+    def ask_for_help(self, question: str, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        if snapshot is None:
+            snapshot = self.capture_help_snapshot()
         result = send_help_request(
             webhook_url=str(self.settings.get("webhook_url") or ""),
             webhook_secret=str(self.settings.get("webhook_secret") or ""),
             question=question,
-            png_bytes=png,
-            status=self.status_payload(),
+            image_bytes=snapshot["image_bytes"],
+            media_type=str(snapshot.get("media_type") or "image/jpeg"),
+            status=snapshot["status"],
             root=self.root,
         )
         self.state.set_help_message(result["message"])

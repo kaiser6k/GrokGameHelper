@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -19,6 +20,14 @@ def _tokens_match(given: str, expected: str) -> bool:
     left = hashlib.sha256(given.encode("utf-8")).digest()
     right = hashlib.sha256(expected.encode("utf-8")).digest()
     return hmac.compare_digest(left, right)
+
+
+def _read_json_sync(request: Request) -> Any:
+    """Read and parse a JSON body from a sync endpoint (runs in the thread pool)."""
+    from anyio.from_thread import run as run_async_from_thread
+
+    raw = run_async_from_thread(request.body)
+    return json.loads(raw)
 
 
 def create_app(runtime: HelperRuntime) -> FastAPI:
@@ -80,9 +89,11 @@ def create_app(runtime: HelperRuntime) -> FastAPI:
         return runtime.clear_overlay()
 
     @app.post("/actions")
-    async def actions(request: Request, _auth: None = Depends(require_token)) -> JSONResponse:
+    def actions(request: Request, _auth: None = Depends(require_token)) -> JSONResponse:
+        # A regular def runs in FastAPI's thread pool, so action waits do not
+        # block the event loop or delay /screenshot, /overlay, and /stop.
         try:
-            body = await request.json()
+            body = _read_json_sync(request)
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Send the actions as JSON.") from exc
         result = runtime.run_actions(body)

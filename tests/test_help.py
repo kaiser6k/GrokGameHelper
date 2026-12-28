@@ -1,3 +1,7 @@
+from io import BytesIO
+
+from PIL import Image
+
 from grok_game_helper.webhook import send_help_request
 
 
@@ -7,8 +11,10 @@ def test_help_saves_locally_when_no_webhook(runtime, tmp_path):
     assert result["saved"] is True
     assert result["sent"] is False
     assert (tmp_path / "data" / "captures").exists()
-    saved = list((tmp_path / "data" / "captures").glob("help-*.png"))
+    saved = list((tmp_path / "data" / "captures").glob("help-*.jpg"))
     assert saved
+    image = Image.open(BytesIO(saved[0].read_bytes()))
+    assert image.format == "JPEG"
 
 
 def test_help_request_without_url_writes_note(tmp_path):

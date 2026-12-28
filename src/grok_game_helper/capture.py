@@ -8,6 +8,9 @@ from typing import Protocol
 
 from grok_game_helper.windows_info import get_active_window_rect
 
+JPEG_QUALITY = 80
+HELP_MAX_WIDTH = 1280
+
 
 class CaptureError(RuntimeError):
     pass
@@ -18,25 +21,68 @@ class Capturer(Protocol):
         ...
 
 
+def normalize_image_format(image_format: str | None) -> str:
+    fmt = (image_format or "png").strip().lower()
+    return "jpeg" if fmt in {"jpg", "jpeg"} else "png"
+
+
+def media_type_for(image_format: str | None) -> str:
+    return "image/jpeg" if normalize_image_format(image_format) == "jpeg" else "image/png"
+
+
+def _check_max_width(max_width: int | None) -> None:
+    if max_width is not None and max_width < 16:
+        raise CaptureError("max_width must be at least 16.")
+
+
+def resize_image(image, max_width: int | None):
+    """Shrink a Pillow image so it is at most max_width pixels wide."""
+    _check_max_width(max_width)
+    if not max_width or image.width <= max_width:
+        return image
+    from PIL import Image
+
+    ratio = max_width / float(image.width)
+    new_size = (max_width, max(1, int(round(image.height * ratio))))
+    return image.resize(new_size, Image.Resampling.LANCZOS)
+
+
+def encode_image(
+    image,
+    image_format: str = "png",
+    max_width: int | None = None,
+    quality: int = JPEG_QUALITY,
+) -> tuple[bytes, str]:
+    """Resize (if needed) and encode a Pillow image exactly once."""
+    image = resize_image(image, max_width)
+    out = io.BytesIO()
+    if normalize_image_format(image_format) == "jpeg":
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        image.save(out, format="JPEG", quality=quality)
+        return out.getvalue(), "image/jpeg"
+    image.save(out, format="PNG")
+    return out.getvalue(), "image/png"
+
+
 def _resize_png(png_bytes: bytes, max_width: int | None) -> bytes:
+    """Resize PNG bytes. Kept for compatibility; capture no longer uses it."""
     if not max_width:
         return png_bytes
-    if max_width < 16:
-        raise CaptureError("max_width must be at least 16.")
+    _check_max_width(max_width)
     from PIL import Image
 
     image = Image.open(io.BytesIO(png_bytes))
     if image.width <= max_width:
         return png_bytes
-    ratio = max_width / float(image.width)
-    new_size = (max_width, max(1, int(round(image.height * ratio))))
-    resized = image.resize(new_size, Image.Resampling.LANCZOS)
+    resized = resize_image(image, max_width)
     out = io.BytesIO()
     resized.save(out, format="PNG")
     return out.getvalue()
 
 
 def png_to_jpeg(png_bytes: bytes, quality: int = 85) -> bytes:
+    """Convert PNG bytes to JPEG. Kept for compatibility; capture no longer uses it."""
     from PIL import Image
 
     image = Image.open(io.BytesIO(png_bytes)).convert("RGB")
@@ -52,7 +98,7 @@ def to_base64(data: bytes) -> str:
 class ScreenCapturer:
     """Capture the primary screen or the active window."""
 
-    def capture_png(self, max_width: int | None = None, target: str = "screen") -> bytes:
+    def _grab_image(self, target: str):
         try:
             import mss
             from PIL import Image
@@ -74,14 +120,26 @@ class ScreenCapturer:
             else:
                 monitor = sct.monitors[1]
             raw = sct.grab(monitor)
-            image = Image.frombytes("RGB", raw.size, raw.rgb)
-            out = io.BytesIO()
-            image.save(out, format="PNG")
-            return _resize_png(out.getvalue(), max_width)
+            return Image.frombytes("RGB", raw.size, raw.rgb)
+
+    def capture_image(
+        self,
+        max_width: int | None = None,
+        target: str = "screen",
+        image_format: str = "png",
+        quality: int = JPEG_QUALITY,
+    ) -> tuple[bytes, str]:
+        """Grab the screen and encode it once, in the requested format."""
+        image = self._grab_image(target)
+        return encode_image(image, image_format=image_format, max_width=max_width, quality=quality)
+
+    def capture_png(self, max_width: int | None = None, target: str = "screen") -> bytes:
+        data, _media = self.capture_image(max_width=max_width, target=target, image_format="png")
+        return data
 
 
 class StaticCapturer:
-    """Test double that returns a tiny generated PNG."""
+    """Test double that returns a tiny generated image."""
 
     def __init__(self, width: int = 64, height: int = 48, color: tuple[int, int, int] = (40, 120, 200)) -> None:
         self.width = width
@@ -89,11 +147,19 @@ class StaticCapturer:
         self.color = color
         self.calls: list[dict[str, object]] = []
 
-    def capture_png(self, max_width: int | None = None, target: str = "screen") -> bytes:
+    def capture_image(
+        self,
+        max_width: int | None = None,
+        target: str = "screen",
+        image_format: str = "png",
+        quality: int = JPEG_QUALITY,
+    ) -> tuple[bytes, str]:
         from PIL import Image
 
-        self.calls.append({"max_width": max_width, "target": target})
+        self.calls.append({"max_width": max_width, "target": target, "image_format": image_format})
         image = Image.new("RGB", (self.width, self.height), self.color)
-        out = io.BytesIO()
-        image.save(out, format="PNG")
-        return _resize_png(out.getvalue(), max_width)
+        return encode_image(image, image_format=image_format, max_width=max_width, quality=quality)
+
+    def capture_png(self, max_width: int | None = None, target: str = "screen") -> bytes:
+        data, _media = self.capture_image(max_width=max_width, target=target, image_format="png")
+        return data

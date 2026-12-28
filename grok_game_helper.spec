@@ -3,11 +3,11 @@ from pathlib import Path
 
 root = Path(SPECPATH)
 icon_file = root / "assets" / "grok_game_helper.ico"
-card_db = root / "data" / "games" / "mtga_cards.json.gz"
-
 datas = [(str(icon_file), "assets")]
-if card_db.is_file():
-    datas.append((str(card_db), "data/games"))
+for card_name in ("mtga_cards.json.gz", "mtga_cards.json"):
+    card_db = root / "data" / "games" / card_name
+    if card_db.is_file():
+        datas.append((str(card_db), "data/games"))
 
 a = Analysis(
     [str(root / "launch_helper.py")],

@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from grok_game_helper.control_border import ControlBorderWindow
+from grok_game_helper.corner_hud import CornerHud
 from grok_game_helper.hotkeys import HotkeyService, start_windows_dictation
 from grok_game_helper.icon import ensure_icon, load_tray_image
 from grok_game_helper.overlay_window import OverlayWindow
@@ -44,6 +45,13 @@ class CompanionApp:
         self._apply_window_icon()
 
         self.overlay_window = OverlayWindow(self.root, runtime.overlay)
+        self.corner_hud = CornerHud(
+            self.root,
+            runtime.hud,
+            on_send=self.send_hud_question,
+            on_toggle_live=self.toggle_live_watch,
+            on_open_settings=self.open_settings_from_hud,
+        )
         self.control_border = ControlBorderWindow(self.root, self.runtime.state.snapshot)
         self._hidden_to_tray = False
         self._quitting = False
@@ -69,6 +77,9 @@ class CompanionApp:
     def start(self) -> None:
         self.hotkeys.start()
         self._start_tray()
+        # Start tucked away in the tray; the corner HUD is the everyday interface.
+        if self.tray is not None and self.tray.available:
+            self.root.after(0, self.hide_to_tray)
         self.root.mainloop()
 
     def _apply_window_icon(self) -> None:
@@ -133,6 +144,12 @@ class CompanionApp:
             return
         self._hidden_to_tray = True
         self.root.withdraw()
+        # Keep the corner HUD visible even if the hidden parent would hide it.
+        try:
+            self.corner_hud.window.deiconify()
+            self.corner_hud.window.attributes("-topmost", True)
+        except Exception:
+            pass
         if not self.runtime.settings.get("tray_hint_shown"):
             self.tray.notify_first_hide()
             self.runtime.update_settings({"tray_hint_shown": True})
@@ -144,7 +161,8 @@ class CompanionApp:
             self.hide_to_tray()
 
     def _ask_from_tray(self) -> None:
-        self._ask_and_raise_window()
+        # Open the corner card instead of the big window.
+        self.runtime.hud.expand()
 
     def _on_unmap(self, event) -> None:
         if self._quitting or event.widget is not self.root:
@@ -373,6 +391,14 @@ class CompanionApp:
         if self.tray is not None:
             self.tray.update_tooltip()
         self.control_border.refresh()
+        self._refresh_game_badge()
+
+    def _refresh_game_badge(self) -> None:
+        try:
+            game = self.runtime.detected_game()
+        except Exception:
+            game = None
+        self.runtime.hud.set_game(str(game.get("label")) if game else "")
 
     def _poll(self) -> None:
         self._refresh()
@@ -412,27 +438,38 @@ class CompanionApp:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _ask_and_raise_window(self) -> None:
-        """Capture the game first, then bring the helper window to the front."""
-        question = self._question_text()
-        self.help_var.set("Taking a picture of the screen…")
+    def _ask_from_hotkey(self) -> None:
+        """Ctrl+Shift+G opens the corner card. The big window stays hidden."""
+        self.runtime.hud.expand()
+
+    def send_hud_question(self, question: str) -> None:
+        """Send a question typed in the corner HUD, using a fresh screenshot."""
+        self.runtime.hud.thinking(question)
+        self.help_var.set("Thinking…")
 
         def work() -> None:
             try:
                 snapshot = self.runtime.capture_help_snapshot()
-            except Exception:
-                snapshot = None
-            self.root.after(0, self.show_window)
-            if snapshot is None:
-                self.root.after(0, lambda: self.help_var.set("Could not take a picture of the screen."))
+            except Exception as exc:
+                message = str(exc) or "Could not take a picture of the screen."
+                self.runtime.hud.failed(message)
+                self.root.after(0, lambda: self.help_var.set(message))
                 return
             result = self.runtime.ask_for_help(question, snapshot=snapshot)
-            self.root.after(0, lambda: self.help_var.set(result["message"]))
+            text = result.get("reply") or result.get("message") or "Sent."
+            self.root.after(0, lambda: self.help_var.set(text))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _ask_from_hotkey(self) -> None:
-        self._ask_and_raise_window()
+    def toggle_live_watch(self) -> None:
+        def work() -> None:
+            self.runtime.toggle_live()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_settings_from_hud(self) -> None:
+        self.show_window()
+        self.open_settings()
 
     def speak_question(self) -> None:
         self.question.focus_set()
@@ -502,6 +539,7 @@ class CompanionApp:
     def quit_app(self) -> None:
         self._quitting = True
         self.runtime.emergency_stop()
+        self.runtime.shutdown()
         self.hotkeys.stop()
         try:
             from grok_game_helper.webhook import close_http_client
@@ -582,29 +620,39 @@ class SettingsDialog:
         self.result_var.set("Saved.")
 
     def _test(self) -> None:
+        # Run the network checks on a background thread so the window, and the
+        # F12 Stop hotkey that is delivered through it, never freeze.
         self._save()
         host = self.runtime.settings["bind_host"]
         port = self.runtime.settings["bridge_port"]
         token = self.runtime.settings["bridge_token"]
-        messages: list[str] = []
-        try:
-            import httpx
+        webhook_url = str(self.runtime.settings.get("webhook_url") or "")
+        webhook_secret = str(self.runtime.settings.get("webhook_secret") or "")
+        self.result_var.set("Testing…")
 
-            response = httpx.get(
-                f"http://{host}:{port}/status",
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=4.0,
-            )
-            if response.status_code == 200:
-                messages.append("Helper link is working.")
-            else:
-                messages.append("Helper link answered, but the password may be wrong.")
-        except Exception:
-            messages.append("Could not reach the helper link. Close and open the helper after changing the port.")
+        def work() -> None:
+            messages: list[str] = []
+            try:
+                import httpx
 
-        webhook_result = test_webhook(
-            str(self.runtime.settings.get("webhook_url") or ""),
-            str(self.runtime.settings.get("webhook_secret") or ""),
-        )
-        messages.append(webhook_result["message"])
-        self.result_var.set(" ".join(messages))
+                response = httpx.get(
+                    f"http://{host}:{port}/status",
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=4.0,
+                )
+                if response.status_code == 200:
+                    messages.append("Helper link is working.")
+                else:
+                    messages.append("Helper link answered, but the password may be wrong.")
+            except Exception:
+                messages.append("Could not reach the helper link. Close and open the helper after changing the port.")
+
+            webhook_result = test_webhook(webhook_url, webhook_secret)
+            messages.append(webhook_result["message"])
+            text = " ".join(messages)
+            try:
+                self.win.after(0, lambda: self.result_var.set(text))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, name="grok-helper-test-connection", daemon=True).start()

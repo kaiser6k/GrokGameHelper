@@ -70,11 +70,82 @@ def save_capture_locally(
     return image_path
 
 
+REPLY_KEYS = ("reply", "tip", "overlay_text", "answer", "message")
+MAX_REPLY_LEN = 1200
+_GENERIC_MESSAGES = {
+    "ok",
+    "sent",
+    "received",
+    "success",
+    "accepted",
+    "workflow was started",
+    "sent to grok bot.",
+}
+
+
+def extract_reply_text(response: Any) -> str:
+    """Return a direct reply from the webhook response, if it contains one.
+
+    Looks for reply, tip, overlay_text, answer, or message in a JSON object
+    (also inside a nested "data" or "result" object). Plain-text responses are
+    used when they are short. Generic acknowledgements are ignored.
+    """
+    try:
+        content_type = str(response.headers.get("content-type", "")).lower()
+    except Exception:
+        content_type = ""
+    data: Any = None
+    try:
+        data = response.json()
+    except Exception:
+        data = None
+    text = _reply_from_json(data)
+    if text:
+        return text
+    if data is None and "json" not in content_type:
+        try:
+            body = str(response.text or "").strip()
+        except Exception:
+            body = ""
+        if body and len(body) <= MAX_REPLY_LEN and not body.startswith("<"):
+            return body
+    return ""
+
+
+def _reply_from_json(data: Any) -> str:
+    if isinstance(data, str):
+        text = data.strip()
+        return text[:MAX_REPLY_LEN] if text and text.lower() not in _GENERIC_MESSAGES else ""
+    if isinstance(data, list) and data:
+        return _reply_from_json(data[0])
+    if not isinstance(data, dict):
+        return ""
+    for key in REPLY_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            if key == "message" and text.lower() in _GENERIC_MESSAGES:
+                continue
+            return text[:MAX_REPLY_LEN]
+        if isinstance(value, dict):
+            nested = _reply_from_json(value)
+            if nested:
+                return nested
+    for key in ("data", "result", "output"):
+        nested = data.get(key)
+        if isinstance(nested, (dict, list)):
+            text = _reply_from_json(nested)
+            if text:
+                return text
+    return ""
+
+
 def build_help_payload(
     question: str,
     image_bytes: bytes,
     status: dict[str, Any],
     media_type: str = "image/jpeg",
+    game_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON body sent to the Grok Bot webhook.
 
@@ -98,6 +169,8 @@ def build_help_payload(
     if "jpeg" in media:
         payload["screenshot_jpeg_base64"] = encoded
     payload["screenshot_png_base64"] = encoded
+    if game_context:
+        payload["game_context"] = game_context
     return payload
 
 
@@ -112,6 +185,7 @@ def send_help_request(
     timeout: float = 20.0,
     media_type: str = "image/jpeg",
     png_bytes: bytes | None = None,
+    game_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if image_bytes is None:
         image_bytes = png_bytes or b""
@@ -128,7 +202,7 @@ def send_help_request(
             "message": f"Saved on this PC: {path.name}",
         }
 
-    payload = build_help_payload(clean_question, image_bytes, status, media_type)
+    payload = build_help_payload(clean_question, image_bytes, status, media_type, game_context)
     headers = {"Content-Type": "application/json"}
     if webhook_secret:
         headers["Authorization"] = f"Bearer {webhook_secret}"
@@ -147,12 +221,16 @@ def send_help_request(
         response = get_http_client().post(webhook_url.strip(), json=payload, headers=headers, timeout=timeout)
         if response.status_code >= 400:
             return _save_failure()
-        return {
+        reply = extract_reply_text(response)
+        result: dict[str, Any] = {
             "ok": True,
             "sent": True,
             "saved": False,
             "message": "Sent to Grok Bot.",
         }
+        if reply:
+            result["reply"] = reply
+        return result
     except Exception:
         return _save_failure()
 

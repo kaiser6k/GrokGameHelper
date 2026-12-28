@@ -6,5 +6,8 @@
   "bridge_token": "CHANGE_ME_BRIDGE_TOKEN",
   "overlay_timeout_sec": 15,
   "ask_before_acting": false,
-  "tray_hint_shown": false
+  "tray_hint_shown": false,
+  "hud_corner": "top-right",
+  "live_interval_ms": 1000,
+  "live_watch": false
 }

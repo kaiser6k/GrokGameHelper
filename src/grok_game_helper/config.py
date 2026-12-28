@@ -12,6 +12,7 @@ from grok_game_helper.paths import app_dir
 
 
 APP_DIR_NAME = "data"
+HUD_CORNERS = ("top-right", "top-left", "bottom-right", "bottom-left")
 SETTINGS_FILE = "settings.json"
 
 DEFAULTS: dict[str, Any] = {
@@ -23,6 +24,9 @@ DEFAULTS: dict[str, Any] = {
     "overlay_timeout_sec": 15,
     "ask_before_acting": False,
     "tray_hint_shown": False,
+    "hud_corner": "top-right",
+    "live_interval_ms": 1000,
+    "live_watch": False,
 }
 
 
@@ -81,6 +85,14 @@ def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     data["overlay_timeout_sec"] = _clean_timeout(data.get("overlay_timeout_sec", 15))
     data["ask_before_acting"] = bool(data.get("ask_before_acting", False))
     data["tray_hint_shown"] = bool(data.get("tray_hint_shown", False))
+    corner = str(data.get("hud_corner") or "top-right").strip().lower()
+    data["hud_corner"] = corner if corner in HUD_CORNERS else "top-right"
+    try:
+        interval = int(data.get("live_interval_ms", 1000))
+    except (TypeError, ValueError):
+        interval = 1000
+    data["live_interval_ms"] = max(250, min(10000, interval))
+    data["live_watch"] = bool(data.get("live_watch", False))
     token = str(data.get("bridge_token") or "").strip()
     data["bridge_token"] = token or new_token()
     return data

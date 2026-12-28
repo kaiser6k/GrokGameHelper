@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import time
 import tkinter as tk
 from typing import Any
 
@@ -69,6 +71,8 @@ class OverlayWindow:
         )
         self.canvas.pack(fill="both", expand=True)
         self._visible = False
+        self._dirty = True
+        self._last_drawn: tuple[Any, ...] | None = None
         manager.add_listener(self._schedule_redraw)
         self._place_fullscreen()
         self.window.after(200, self._tick)
@@ -80,13 +84,22 @@ class OverlayWindow:
         self.canvas.config(width=width, height=height)
 
     def _schedule_redraw(self) -> None:
+        self._dirty = True
         try:
             self.master.after(0, self.redraw)
         except Exception:
             pass
 
     def _tick(self) -> None:
-        self.redraw()
+        # Only redraw when something changed (a new tip, a clear, or an expiry).
+        # Idle checks are cheap, so gaming has almost no overlay redraw cost.
+        try:
+            expires_at = getattr(self.manager, "expires_at", None)
+            expired = bool(self._visible and expires_at is not None and time.time() >= expires_at)
+            if self._dirty or expired:
+                self.redraw()
+        except Exception:
+            pass
         try:
             self.window.after(250, self._tick)
         except Exception:
@@ -94,12 +107,25 @@ class OverlayWindow:
 
     def redraw(self) -> None:
         snapshot = self.manager.snapshot()
-        self.canvas.delete("all")
+        self._dirty = False
         if not snapshot["active"]:
             if self._visible:
+                self.canvas.delete("all")
                 self.window.withdraw()
                 self._visible = False
+            self._last_drawn = None
             return
+
+        key = (
+            snapshot["tip"],
+            json.dumps(snapshot["highlights"], sort_keys=True, default=str),
+            self.master.winfo_screenwidth(),
+            self.master.winfo_screenheight(),
+        )
+        if self._visible and key == self._last_drawn:
+            return
+        self._last_drawn = key
+        self.canvas.delete("all")
 
         self._place_fullscreen()
         if snapshot["tip"]:

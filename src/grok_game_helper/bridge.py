@@ -22,12 +22,16 @@ def _tokens_match(given: str, expected: str) -> bool:
     return hmac.compare_digest(left, right)
 
 
-def _read_json_sync(request: Request) -> Any:
-    """Read and parse a JSON body from a sync endpoint (runs in the thread pool)."""
+def _read_body_sync(request: Request) -> bytes:
+    """Read a request body from a sync endpoint (runs in the thread pool)."""
     from anyio.from_thread import run as run_async_from_thread
 
-    raw = run_async_from_thread(request.body)
-    return json.loads(raw)
+    return run_async_from_thread(request.body)
+
+
+def _read_json_sync(request: Request) -> Any:
+    """Read and parse a JSON body from a sync endpoint (runs in the thread pool)."""
+    return json.loads(_read_body_sync(request))
 
 
 def create_app(runtime: HelperRuntime) -> FastAPI:
@@ -63,6 +67,8 @@ def create_app(runtime: HelperRuntime) -> FastAPI:
         target: str = Query(default="screen"),
         format: str = Query(default="png"),
         encoding: str = Query(default="bytes"),
+        prefer_cached: bool = Query(default=False),
+        max_age_ms: int | None = Query(default=None, ge=0, le=600000),
         accept: str | None = Header(default=None),
     ) -> Response:
         wants_json = encoding.lower() in {"json", "base64"} or (
@@ -70,8 +76,22 @@ def create_app(runtime: HelperRuntime) -> FastAPI:
         )
         image_format = "jpeg" if format.lower() in {"jpg", "jpeg"} else "png"
         if format.lower() == "json" or wants_json:
-            return JSONResponse(runtime.capture_json(max_width=max_width, target=target, image_format=image_format))
-        data, media = runtime.capture_image(max_width=max_width, target=target, image_format=image_format)
+            return JSONResponse(
+                runtime.capture_json(
+                    max_width=max_width,
+                    target=target,
+                    image_format=image_format,
+                    prefer_cached=prefer_cached,
+                    max_age_ms=max_age_ms,
+                )
+            )
+        data, media = runtime.capture_image(
+            max_width=max_width,
+            target=target,
+            image_format=image_format,
+            prefer_cached=prefer_cached,
+            max_age_ms=max_age_ms,
+        )
         return Response(content=data, media_type=media)
 
     @app.post("/overlay")
@@ -109,6 +129,55 @@ def create_app(runtime: HelperRuntime) -> FastAPI:
     @app.post("/actions/cancel")
     def actions_cancel(_auth: None = Depends(require_token)) -> dict[str, Any]:
         return runtime.cancel_pending_actions()
+
+    @app.get("/stream/latest")
+    def stream_latest(_auth: None = Depends(require_token)) -> dict[str, Any]:
+        info = runtime.frames.latest_metadata()
+        game = runtime.detected_game()
+        if not info.get("detected_game") and game:
+            info["detected_game"] = game
+        info["hud"] = runtime.hud.snapshot()
+        return info
+
+    @app.get("/live/status")
+    def live_status(_auth: None = Depends(require_token)) -> dict[str, Any]:
+        return stream_latest()
+
+    @app.post("/live")
+    def live(request: Request, _auth: None = Depends(require_token)) -> dict[str, Any]:
+        body: Any = {}
+        try:
+            raw = _read_body_sync(request)
+            if raw:
+                body = json.loads(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Send the Live Watch setting as JSON.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="Send a JSON object.")
+        if "enabled" in body:
+            enabled = bool(body.get("enabled"))
+        elif "live" in body:
+            enabled = bool(body.get("live"))
+        else:
+            enabled = not runtime.frames.enabled
+        interval = body.get("interval_ms")
+        return runtime.set_live(enabled, int(interval) if interval is not None else None)
+
+    @app.get("/games/mtga/cards")
+    def mtga_cards(
+        _auth: None = Depends(require_token),
+        q: str = Query(default=""),
+        limit: int = Query(default=10, ge=1, le=50),
+    ) -> dict[str, Any]:
+        return runtime.search_mtga_cards(q, limit)
+
+    @app.get("/games/detect")
+    def games_detect(_auth: None = Depends(require_token)) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "active_window_title": runtime.title_provider(),
+            "detected_game": runtime.detected_game(),
+        }
 
     @app.post("/stop")
     def stop(_auth: None = Depends(require_token)) -> dict[str, Any]:

@@ -17,6 +17,9 @@ from grok_game_helper.capture import (
 )
 from grok_game_helper.config import load_settings, save_settings
 from grok_game_helper.coords import ScreenSize
+from grok_game_helper.frame_buffer import DEFAULT_MAX_AGE_MS, FrameBuffer
+from grok_game_helper.games import card_summary, detect_game, get_card_index, get_foreground_process_name
+from grok_game_helper.hud import HudModel
 from grok_game_helper.input_backend import InputBackend, create_input_backend
 from grok_game_helper.overlay import OverlayError, OverlayManager
 from grok_game_helper.state import AppState, MODE_COACH
@@ -51,6 +54,16 @@ class HelperRuntime:
         self.screen_provider = screen_provider or get_screen_size
         self.title_provider = title_provider or get_active_window_title
         self.actions = ActionRunner(self.state, self.input_backend, self.screen_provider)
+        self.process_provider: Callable[[], str] = get_foreground_process_name
+        self.hud = HudModel(str(self.settings.get("hud_corner", "top-right")))
+        self.frames = FrameBuffer(
+            self.capturer,
+            self.title_provider,
+            self.detect_game_for_title,
+            interval_ms=int(self.settings.get("live_interval_ms", 1000)),
+        )
+        if bool(self.settings.get("live_watch", False)):
+            self.set_live(True)
         # Always start safe, even if a previous session ended in Control Mode.
         self.state.disable_control()
         self.state.emergency_stop = False
@@ -78,6 +91,9 @@ class HelperRuntime:
             "action_running": snap["action_running"],
             "waiting_for_confirmation": snap["waiting_for_confirmation"],
             "active_window_title": self.title_provider(),
+            "detected_game": self.detected_game(),
+            "live": self.frames.latest_metadata() if hasattr(self, "frames") else None,
+            "hud": self.hud.snapshot() if hasattr(self, "hud") else None,
             "screen": {"width": screen.width, "height": screen.height},
             "overlay_active": overlay["active"],
             "overlay": overlay,
@@ -89,13 +105,37 @@ class HelperRuntime:
             },
         }
 
+    def detect_game_for_title(self, title: str) -> dict[str, Any] | None:
+        process = ""
+        try:
+            process = self.process_provider() or ""
+        except Exception:
+            process = ""
+        return detect_game(title, process)
+
+    def detected_game(self) -> dict[str, Any] | None:
+        try:
+            title = self.title_provider() or ""
+        except Exception:
+            title = ""
+        return self.detect_game_for_title(title)
+
+    def cached_frame(self, max_age_ms: float = DEFAULT_MAX_AGE_MS) -> dict[str, Any] | None:
+        return self.frames.get_fresh(max_age_ms)
+
     def capture_image(
         self,
         *,
         max_width: int | None = None,
         target: str = "screen",
         image_format: str = "png",
+        prefer_cached: bool = False,
+        max_age_ms: float | None = None,
     ) -> tuple[bytes, str]:
+        if prefer_cached or max_age_ms is not None:
+            cached = self._cached_jpeg_for(max_width=max_width, target=target, max_age_ms=max_age_ms)
+            if cached is not None:
+                return cached, "image/jpeg"
         fmt = normalize_image_format(image_format)
         # Capturers that can encode directly do it in one pass from the raw grab.
         direct = getattr(self.capturer, "capture_image", None)
@@ -109,14 +149,39 @@ class HelperRuntime:
         image.load()
         return encode_image(image, image_format=fmt, max_width=max_width)
 
+    def _cached_jpeg_for(
+        self,
+        *,
+        max_width: int | None,
+        target: str,
+        max_age_ms: float | None,
+    ) -> bytes | None:
+        if (target or "screen").strip().lower() != "screen":
+            return None
+        age = DEFAULT_MAX_AGE_MS if max_age_ms is None else float(max_age_ms)
+        frame = self.frames.get_fresh(age)
+        if frame is None:
+            return None
+        if max_width is not None and int(max_width) < int(frame["width"]):
+            return None
+        return frame["jpeg"]
+
     def capture_json(
         self,
         *,
         max_width: int | None = None,
         target: str = "screen",
         image_format: str = "png",
+        prefer_cached: bool = False,
+        max_age_ms: float | None = None,
     ) -> dict[str, Any]:
-        data, media = self.capture_image(max_width=max_width, target=target, image_format=image_format)
+        data, media = self.capture_image(
+            max_width=max_width,
+            target=target,
+            image_format=image_format,
+            prefer_cached=prefer_cached,
+            max_age_ms=max_age_ms,
+        )
         screen = self.screen()
         return {
             "ok": True,
@@ -137,6 +202,9 @@ class HelperRuntime:
             )
         except OverlayError:
             raise
+        tip = snapshot.get("tip") or ""
+        if tip and hasattr(self, "hud"):
+            self.hud.reply(str(tip), source="overlay")
         return {"ok": True, "overlay": snapshot}
 
     def clear_overlay(self) -> dict[str, Any]:
@@ -193,33 +261,115 @@ class HelperRuntime:
         self.state.set_ask_before_acting(bool(self.settings["ask_before_acting"]))
         return self.settings
 
-    def capture_help_snapshot(self) -> dict[str, Any]:
+    def capture_help_snapshot(self, *, use_cache: bool = True) -> dict[str, Any]:
         """Grab a small JPEG of the screen and the status (including the active window title).
 
-        Call this before showing the helper window so the window cannot cover the
+        Uses the live frame buffer when it has a frame less than 1 second old.
+        Call this before showing any helper window so the window cannot cover the
         game or become the active window.
         """
-        data, media = self.capture_image(
-            max_width=HELP_MAX_WIDTH,
-            target="screen",
-            image_format="jpeg",
-        )
-        return {"image_bytes": data, "media_type": media, "status": self.status_payload()}
+        data: bytes | None = None
+        media = "image/jpeg"
+        cached = False
+        if use_cache:
+            frame = self.frames.get_fresh(DEFAULT_MAX_AGE_MS)
+            if frame is not None:
+                data = frame["jpeg"]
+                cached = True
+        if data is None:
+            data, media = self.capture_image(
+                max_width=HELP_MAX_WIDTH,
+                target="screen",
+                image_format="jpeg",
+            )
+        status = self.status_payload()
+        return {
+            "image_bytes": data,
+            "media_type": media,
+            "status": status,
+            "cached": cached,
+            "game_context": self.game_context_for("", status),
+        }
+
+    def game_context_for(self, question: str, status: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """When MTG Arena is active, attach summaries of cards named in the question."""
+        status = status or {}
+        title = str(status.get("active_window_title") or "")
+        if not title:
+            try:
+                title = self.title_provider() or ""
+            except Exception:
+                title = ""
+        game = status.get("detected_game") if isinstance(status.get("detected_game"), dict) else None
+        if game is None:
+            game = self.detect_game_for_title(title)
+        if not game or game.get("id") != "mtga":
+            return None
+        index = get_card_index(self.root)
+        mentions = index.find_mentions(question) if question else []
+        return {
+            "game": game.get("id"),
+            "game_name": game.get("name"),
+            "card_database_count": len(index),
+            "cards": [card_summary(card) for card in mentions],
+        }
 
     def ask_for_help(self, question: str, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         if snapshot is None:
             snapshot = self.capture_help_snapshot()
+        status = snapshot["status"]
+        game_context = self.game_context_for(question, status)
+        if hasattr(self, "hud"):
+            self.hud.thinking(question)
         result = send_help_request(
             webhook_url=str(self.settings.get("webhook_url") or ""),
             webhook_secret=str(self.settings.get("webhook_secret") or ""),
             question=question,
             image_bytes=snapshot["image_bytes"],
             media_type=str(snapshot.get("media_type") or "image/jpeg"),
-            status=snapshot["status"],
+            status=status,
             root=self.root,
+            game_context=game_context,
         )
         self.state.set_help_message(result["message"])
+        if hasattr(self, "hud"):
+            if result.get("reply"):
+                self.hud.reply(str(result["reply"]), source="webhook")
+            elif not result.get("sent"):
+                self.hud.failed(str(result.get("message") or "Could not send."))
+            else:
+                # Sent, waiting for Grok Bot to post a tip to /overlay.
+                pass
         return result
+
+    def set_live(self, enabled: bool, interval_ms: int | None = None) -> dict[str, Any]:
+        info = self.frames.set_live(enabled, interval_ms)
+        self.hud.set_live(bool(enabled))
+        self.settings["live_watch"] = bool(enabled)
+        if interval_ms is not None:
+            self.settings["live_interval_ms"] = self.frames.interval_ms
+        return info
+
+    def toggle_live(self) -> dict[str, Any]:
+        return self.set_live(not self.frames.enabled)
+
+    def search_mtga_cards(self, query: str, limit: int = 10) -> dict[str, Any]:
+        index = get_card_index(self.root)
+        results = index.search(query, limit) if query else []
+        return {
+            "ok": True,
+            "game": "mtga",
+            "query": query,
+            "count": len(results),
+            "database_count": len(index),
+            "cards": [card_summary(card) for card in results],
+        }
+
+    def shutdown(self) -> None:
+        try:
+            self.frames.stop()
+        except Exception:
+            pass
 
 
 def create_test_runtime(

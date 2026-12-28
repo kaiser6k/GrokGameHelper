@@ -48,6 +48,8 @@ def fake_mss(monkeypatch):
     import mss
 
     monkeypatch.setattr(mss, "mss", lambda: _FakeMss())
+    if hasattr(mss, "MSS"):
+        monkeypatch.setattr(mss, "MSS", lambda: _FakeMss())
 
 
 @pytest.fixture
@@ -86,6 +88,8 @@ def test_screenshot_endpoint_jpeg_resize_is_single_pass(client, auth_header, run
     import mss
 
     monkeypatch.setattr(mss, "mss", lambda: _FakeMss())
+    if hasattr(mss, "MSS"):
+        monkeypatch.setattr(mss, "MSS", lambda: _FakeMss())
     response = client.get(
         "/screenshot",
         headers=auth_header,
@@ -263,18 +267,22 @@ def _method_source(class_name: str, method_name: str) -> str:
     raise AssertionError(f"{class_name}.{method_name} not found")
 
 
-def test_hotkey_and_tray_help_use_capture_then_raise():
-    assert "_ask_and_raise_window" in _method_source("CompanionApp", "_ask_from_hotkey")
-    assert "_ask_and_raise_window" in _method_source("CompanionApp", "_ask_from_tray")
-    assert "show_window" not in _method_source("CompanionApp", "_ask_from_hotkey")
-    assert "show_window" not in _method_source("CompanionApp", "_ask_from_tray")
+def test_hotkey_and_tray_help_open_corner_hud_not_big_window():
+    hotkey = _method_source("CompanionApp", "_ask_from_hotkey")
+    tray = _method_source("CompanionApp", "_ask_from_tray")
+    assert "hud.expand" in hotkey
+    assert "hud.expand" in tray
+    assert "show_window" not in hotkey
+    assert "show_window" not in tray
+    assert "_ask_and_raise_window" not in hotkey
+    assert "_ask_and_raise_window" not in tray
 
 
-def test_capture_happens_before_window_is_shown():
-    source = _method_source("CompanionApp", "_ask_and_raise_window")
+def test_hud_question_captures_on_worker_before_send():
+    source = _method_source("CompanionApp", "send_hud_question")
     capture_at = source.index("capture_help_snapshot")
-    show_at = source.index("show_window")
     send_at = source.index("ask_for_help")
-    assert capture_at < show_at < send_at
-    # The capture runs on the worker thread, before the window is raised on the UI thread.
+    assert capture_at < send_at
     assert "threading.Thread" in source
+    assert "show_window" not in source
+    assert "thinking" in source

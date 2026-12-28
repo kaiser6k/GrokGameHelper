@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import threading
 from typing import Protocol
 
 from grok_game_helper.windows_info import get_active_window_rect
@@ -96,11 +97,43 @@ def to_base64(data: bytes) -> str:
 
 
 class ScreenCapturer:
-    """Capture the primary screen or the active window."""
+    """Capture the primary screen or the active window.
+
+    The mss instance is created once and reused, which avoids the setup cost of
+    opening a new screen-capture context for every screenshot. mss instances are
+    tied to the thread that created them, so each thread gets its own instance
+    and a lock keeps grabs from overlapping.
+    """
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._lock = threading.RLock()
+        self.instances_created = 0
+
+    def _sct(self):
+        sct = getattr(self._local, "sct", None)
+        if sct is None:
+            import mss
+
+            factory = getattr(mss, "MSS", None) or mss.mss
+            sct = factory()
+            self._local.sct = sct
+            with self._lock:
+                self.instances_created += 1
+        return sct
+
+    def close(self) -> None:
+        sct = getattr(self._local, "sct", None)
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
+            self._local.sct = None
 
     def _grab_image(self, target: str):
         try:
-            import mss
+            import mss  # noqa: F401
             from PIL import Image
         except ImportError as exc:
             raise CaptureError("Screenshot tools are not installed.") from exc
@@ -109,7 +142,8 @@ class ScreenCapturer:
         if target not in {"screen", "window"}:
             raise CaptureError("target must be screen or window.")
 
-        with mss.mss() as sct:
+        with self._lock:
+            sct = self._sct()
             if target == "window":
                 rect = get_active_window_rect()
                 if rect:
@@ -121,6 +155,10 @@ class ScreenCapturer:
                 monitor = sct.monitors[1]
             raw = sct.grab(monitor)
             return Image.frombytes("RGB", raw.size, raw.rgb)
+
+    def grab_image(self, target: str = "screen"):
+        """Return the raw grab as a Pillow RGB image, without encoding it."""
+        return self._grab_image(target)
 
     def capture_image(
         self,

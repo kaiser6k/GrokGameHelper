@@ -3,12 +3,17 @@ from pathlib import Path
 
 root = Path(SPECPATH)
 icon_file = root / "assets" / "grok_game_helper.ico"
+card_db = root / "data" / "games" / "mtga_cards.json.gz"
+
+datas = [(str(icon_file), "assets")]
+if card_db.is_file():
+    datas.append((str(card_db), "data/games"))
 
 a = Analysis(
     [str(root / "launch_helper.py")],
     pathex=[str(root / "src")],
     binaries=[],
-    datas=[(str(icon_file), "assets")],
+    datas=datas,
     hiddenimports=[
         "uvicorn.logging",
         "uvicorn.loops",

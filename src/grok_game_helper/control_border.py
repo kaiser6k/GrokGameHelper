@@ -96,14 +96,29 @@ class ControlBorderWindow:
         else:
             self._pulse_on = False
             rings = IDLE_RINGS
+        # Skip the full-screen redraw when the border already looks like this.
+        key = (
+            rings,
+            state["pill_text"],
+            bool(state["pulsing"]),
+            self.master.winfo_screenwidth(),
+            self.master.winfo_screenheight(),
+        )
+        if self._visible and key == getattr(self, "_last_drawn", None):
+            return
+        self._last_drawn = key
         self._draw(rings, state["pill_text"], pulsing=state["pulsing"])
 
     def hide(self) -> None:
+        if not self._visible and getattr(self, "_last_drawn", None) is None:
+            self._pulse_on = False
+            return
         self.canvas.delete("all")
         if self._visible:
             self.window.withdraw()
             self._visible = False
         self._pulse_on = False
+        self._last_drawn = None
 
     def _draw(self, rings: tuple[tuple[str, int], ...], pill_text: str, pulsing: bool) -> None:
         self._place_fullscreen()

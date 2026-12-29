@@ -444,7 +444,9 @@ class CompanionApp:
 
     def send_hud_question(self, question: str) -> None:
         """Send a question typed in the corner HUD, using a fresh screenshot."""
-        self.runtime.hud.thinking(question)
+        # Leave HUD "thinking" to the runtime, which sets it only after the
+        # single-flight lock is acquired. A busy reply must not overwrite the
+        # in-flight question.
         self.help_var.set("Thinking…")
 
         def work() -> None:

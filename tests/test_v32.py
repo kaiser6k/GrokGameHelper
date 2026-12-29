@@ -89,7 +89,7 @@ def test_frame_buffer_caches_and_skips_unchanged_encode():
     capturer = _CountingCapturer()
     buf = FrameBuffer(capturer, lambda: "Magic: The Gathering Arena", clock=clock)
     first = buf.capture_now()
-    assert first["width"] == 1280
+    assert first["width"] == 1600
     assert first["jpeg"][:2] == b"\xff\xd8"
     assert buf.encodes == 1
     clock.now += 0.2

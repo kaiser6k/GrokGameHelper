@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import io
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
 from grok_game_helper.actions import ActionError, ActionRunner
 from grok_game_helper.capture import (
+    HELP_JPEG_QUALITY,
     HELP_MAX_WIDTH,
     Capturer,
     ScreenCapturer,
@@ -69,6 +71,8 @@ class HelperRuntime:
         self.state.emergency_stop = False
         self.state.cancel_event.clear()
         self.state.mode = MODE_COACH
+        # Single-flight guard: only one help request may be in flight at a time.
+        self._help_lock = threading.Lock()
 
     @property
     def token(self) -> str:
@@ -131,6 +135,7 @@ class HelperRuntime:
         image_format: str = "png",
         prefer_cached: bool = False,
         max_age_ms: float | None = None,
+        quality: int | None = None,
     ) -> tuple[bytes, str]:
         if prefer_cached or max_age_ms is not None:
             cached = self._cached_jpeg_for(max_width=max_width, target=target, max_age_ms=max_age_ms)
@@ -140,14 +145,22 @@ class HelperRuntime:
         # Capturers that can encode directly do it in one pass from the raw grab.
         direct = getattr(self.capturer, "capture_image", None)
         if callable(direct):
-            return direct(max_width=max_width, target=target, image_format=fmt)
+            if quality is None:
+                return direct(max_width=max_width, target=target, image_format=fmt)
+            try:
+                return direct(max_width=max_width, target=target, image_format=fmt, quality=quality)
+            except TypeError:
+                # Older capturers do not accept a quality argument.
+                return direct(max_width=max_width, target=target, image_format=fmt)
         # Older capturers only return PNG bytes; decode once and encode the result.
         from PIL import Image
 
         png = self.capturer.capture_png(max_width=None, target=target)
         image = Image.open(io.BytesIO(png))
         image.load()
-        return encode_image(image, image_format=fmt, max_width=max_width)
+        if quality is None:
+            return encode_image(image, image_format=fmt, max_width=max_width)
+        return encode_image(image, image_format=fmt, max_width=max_width, quality=quality)
 
     def _cached_jpeg_for(
         self,
@@ -271,6 +284,7 @@ class HelperRuntime:
         data: bytes | None = None
         media = "image/jpeg"
         cached = False
+        frame: dict[str, Any] | None = None
         if use_cache:
             frame = self.frames.get_fresh(DEFAULT_MAX_AGE_MS)
             if frame is not None:
@@ -281,15 +295,78 @@ class HelperRuntime:
                 max_width=HELP_MAX_WIDTH,
                 target="screen",
                 image_format="jpeg",
+                quality=HELP_JPEG_QUALITY,
             )
         status = self.status_payload()
-        return {
+        game_context = self.game_context_for("", status)
+        if game_context is None and frame is not None:
+            # Use the metadata of the frame actually sent, not a later cache update.
+            game_context = self._game_context_from_frame("", status, frame)
+        snapshot: dict[str, Any] = {
             "image_bytes": data,
             "media_type": media,
             "status": status,
             "cached": cached,
-            "game_context": self.game_context_for("", status),
+            "game_context": game_context,
         }
+        if frame is not None:
+            snapshot["cached_frame"] = {
+                "detected_game": frame.get("detected_game"),
+                "captured_game": frame.get("captured_game", frame.get("detected_game")),
+                "active_window": frame.get("active_window") or "",
+            }
+        return snapshot
+
+    def _game_context_from_frame(
+        self,
+        question: str,
+        status: dict[str, Any],
+        frame: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Use the game stored with a specific cached frame."""
+        game = None
+        if isinstance(frame, dict):
+            captured = frame.get("captured_game")
+            detected = frame.get("detected_game")
+            if isinstance(captured, dict):
+                game = captured
+            elif isinstance(detected, dict):
+                game = detected
+        if not isinstance(game, dict) or game.get("id") != "mtga":
+            return None
+        merged = dict(status or {})
+        merged["detected_game"] = game
+        merged["active_window_title"] = str(frame.get("active_window") or merged.get("active_window_title") or "")
+        return self.game_context_for(question, merged)
+
+    def _game_context_for_help(self, question: str, snapshot: dict[str, Any]) -> dict[str, Any] | None:
+        """Attach MTG Arena cards named in the real question.
+
+        The screenshot is often taken before the helper window or HUD takes
+        focus. Snapshot context is built with an empty question, so a fallback
+        must rebuild cards from the question the user actually asked.
+        """
+        status = snapshot.get("status") if isinstance(snapshot.get("status"), dict) else {}
+        context = self.game_context_for(question, status)
+        if context is not None:
+            return context
+
+        saved = snapshot.get("game_context")
+        if isinstance(saved, dict) and saved.get("game") == "mtga":
+            merged = dict(status)
+            merged["detected_game"] = {
+                "id": "mtga",
+                "name": saved.get("game_name") or "",
+                "label": "MTGA",
+            }
+            rebuilt = self.game_context_for(question, merged)
+            if rebuilt is not None:
+                return rebuilt
+
+        cached_frame = snapshot.get("cached_frame")
+        if isinstance(cached_frame, dict):
+            return self._game_context_from_frame(question, status, cached_frame)
+        return None
 
     def game_context_for(self, question: str, status: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """When MTG Arena is active, attach summaries of cards named in the question."""
@@ -315,10 +392,26 @@ class HelperRuntime:
         }
 
     def ask_for_help(self, question: str, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Send one help request. A second call while one is still waiting returns
+        right away with ok=False and busy=True, and does not contact the webhook."""
+        if not self._help_lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "busy": True,
+                "sent": False,
+                "saved": False,
+                "message": "Already waiting on Grok Bot. Please wait for the current reply.",
+            }
+        try:
+            return self._ask_for_help_locked(question, snapshot)
+        finally:
+            self._help_lock.release()
+
+    def _ask_for_help_locked(self, question: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
         if snapshot is None:
             snapshot = self.capture_help_snapshot()
         status = snapshot["status"]
-        game_context = self.game_context_for(question, status)
+        game_context = self._game_context_for_help(question, snapshot)
         if hasattr(self, "hud"):
             self.hud.thinking(question)
         result = send_help_request(

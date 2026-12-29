@@ -1,12 +1,16 @@
 """Live frame buffer: keeps a recent, resized JPEG of the screen in memory.
 
 When Live Watch is on, a background worker grabs the screen every interval
-(default 1000 ms), shrinks it to at most 1280 px wide, and stores it as a JPEG.
+(default 1000 ms), shrinks it to at most 1600 px wide, and stores it as a JPEG.
 If the downscaled pixels have not changed since the last grab, the previous
 JPEG is reused instead of encoding again.
 
 Ask for Help and GET /screenshot?prefer_cached=true can use the cached frame
 when it is fresh, which skips the grab and encode entirely.
+
+Live Watch is local-only: the worker only refreshes the cached screenshot in
+memory. It never sends anything to the Grok Bot webhook. A help request is only
+sent when the user asks for help (or another caller calls ask_for_help).
 """
 
 from __future__ import annotations
@@ -17,10 +21,12 @@ import threading
 import time
 from typing import Any, Callable
 
-from grok_game_helper.capture import HELP_MAX_WIDTH, CaptureError, resize_image
+from grok_game_helper.capture import HELP_JPEG_QUALITY, HELP_MAX_WIDTH, CaptureError, resize_image
 
 LIVE_MAX_WIDTH = HELP_MAX_WIDTH
-LIVE_JPEG_QUALITY = 78
+# Cached frames are what Ask for Help sends when they are fresh, so they use
+# the same quality as a fresh help screenshot.
+LIVE_JPEG_QUALITY = HELP_JPEG_QUALITY
 DEFAULT_INTERVAL_MS = 1000
 MIN_INTERVAL_MS = 250
 MAX_INTERVAL_MS = 10000
@@ -90,6 +96,11 @@ class FrameBuffer:
             title = self.title_provider() or ""
         except Exception:
             title = ""
+        game = None
+        try:
+            game = self.game_detector(title)
+        except Exception:
+            game = None
         with self._lock:
             previous = self._frame
             self.captures += 1
@@ -98,16 +109,14 @@ class FrameBuffer:
                 frame = dict(previous)
                 frame["captured_at"] = self.clock()
                 frame["active_window"] = title
+                frame["detected_game"] = game
+                # Keep the game from the last encode: the screenshot pixels did not change.
+                frame.setdefault("captured_game", previous.get("captured_game", previous.get("detected_game")))
                 frame["reused_encoding"] = True
                 self._frame = frame
                 return dict(frame)
         out = io.BytesIO()
         small.save(out, format="JPEG", quality=self.quality)
-        game = None
-        try:
-            game = self.game_detector(title)
-        except Exception:
-            game = None
         frame = {
             "jpeg": out.getvalue(),
             "hash": digest,
@@ -116,6 +125,7 @@ class FrameBuffer:
             "height": small.height,
             "active_window": title,
             "detected_game": game,
+            "captured_game": game,
             "reused_encoding": False,
         }
         with self._lock:

@@ -121,7 +121,7 @@ def test_help_snapshot_is_resized_jpeg(runtime):
     assert snapshot["media_type"] == "image/jpeg"
     image = Image.open(BytesIO(snapshot["image_bytes"]))
     assert image.format == "JPEG"
-    assert image.width == HELP_MAX_WIDTH == 1280
+    assert image.width == HELP_MAX_WIDTH == 1600
     assert "active_window_title" in snapshot["status"]
     assert runtime.capturer.calls[-1]["image_format"] == "jpeg"
 

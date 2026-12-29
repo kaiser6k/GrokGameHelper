@@ -10,7 +10,11 @@ from typing import Protocol
 from grok_game_helper.windows_info import get_active_window_rect
 
 JPEG_QUALITY = 80
-HELP_MAX_WIDTH = 1280
+# Ask for Help screenshots: a bit larger and higher quality than before
+# (was 1280 px / quality 80) so small text, like MTG Arena cards in hand,
+# stays readable, while still small enough to send quickly.
+HELP_MAX_WIDTH = 1600
+HELP_JPEG_QUALITY = 88
 
 
 class CaptureError(RuntimeError):

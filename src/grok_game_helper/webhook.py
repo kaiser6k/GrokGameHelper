@@ -174,6 +174,50 @@ def build_help_payload(
     return payload
 
 
+DEFAULT_HELP_TIMEOUT_SEC = 30.0
+
+
+def _format_seconds(seconds: float) -> str:
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return str(seconds)
+    if value.is_integer():
+        return str(int(value))
+    return f"{value:g}"
+
+
+def describe_webhook_failure(
+    exc: BaseException | None = None,
+    status_code: int | None = None,
+    timeout: float = DEFAULT_HELP_TIMEOUT_SEC,
+) -> str:
+    """Short, safe reason for a failed help request.
+
+    Examples: "HTTP 502", "timed out after 30s", "connection failed".
+    Never includes the webhook address or secret.
+    """
+    if status_code is not None:
+        return f"HTTP {int(status_code)}"
+    if exc is None:
+        return "unknown error"
+    try:
+        import httpx
+    except Exception:  # pragma: no cover - httpx is a required dependency
+        httpx = None
+    if isinstance(exc, TimeoutError) or (httpx is not None and isinstance(exc, httpx.TimeoutException)):
+        return f"timed out after {_format_seconds(timeout)}s"
+    if httpx is not None and isinstance(exc, httpx.ConnectError):
+        return "connection failed"
+    if httpx is not None and isinstance(exc, httpx.NetworkError):
+        return "network error"
+    if httpx is not None and isinstance(exc, httpx.HTTPError):
+        return "network error"
+    if isinstance(exc, OSError):
+        return "network error"
+    return type(exc).__name__
+
+
 def send_help_request(
     *,
     webhook_url: str,
@@ -182,7 +226,7 @@ def send_help_request(
     image_bytes: bytes | None = None,
     status: dict[str, Any],
     root: Path | None = None,
-    timeout: float = 20.0,
+    timeout: float = DEFAULT_HELP_TIMEOUT_SEC,
     media_type: str = "image/jpeg",
     png_bytes: bytes | None = None,
     game_context: dict[str, Any] | None = None,
@@ -207,20 +251,21 @@ def send_help_request(
     if webhook_secret:
         headers["Authorization"] = f"Bearer {webhook_secret}"
 
-    def _save_failure() -> dict[str, Any]:
+    def _save_failure(reason: str) -> dict[str, Any]:
         path = save_capture_locally(image_bytes, clean_question, root, media_type=media_type)
         return {
             "ok": False,
             "sent": False,
             "saved": True,
             "path": str(path),
-            "message": "Could not reach Grok Bot. The picture was saved on this PC.",
+            "error": reason,
+            "message": f"Could not reach Grok Bot ({reason}). The picture was saved on this PC.",
         }
 
     try:
         response = get_http_client().post(webhook_url.strip(), json=payload, headers=headers, timeout=timeout)
         if response.status_code >= 400:
-            return _save_failure()
+            return _save_failure(describe_webhook_failure(status_code=response.status_code, timeout=timeout))
         reply = extract_reply_text(response)
         result: dict[str, Any] = {
             "ok": True,
@@ -231,8 +276,8 @@ def send_help_request(
         if reply:
             result["reply"] = reply
         return result
-    except Exception:
-        return _save_failure()
+    except Exception as exc:
+        return _save_failure(describe_webhook_failure(exc, timeout=timeout))
 
 
 def test_webhook(webhook_url: str, webhook_secret: str, timeout: float = 8.0) -> dict[str, Any]:

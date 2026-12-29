@@ -1,12 +1,16 @@
 """Live frame buffer: keeps a recent, resized JPEG of the screen in memory.
 
 When Live Watch is on, a background worker grabs the screen every interval
-(default 1000 ms), shrinks it to at most 1280 px wide, and stores it as a JPEG.
+(default 1000 ms), shrinks it to at most 1600 px wide, and stores it as a JPEG.
 If the downscaled pixels have not changed since the last grab, the previous
 JPEG is reused instead of encoding again.
 
 Ask for Help and GET /screenshot?prefer_cached=true can use the cached frame
 when it is fresh, which skips the grab and encode entirely.
+
+Live Watch is local-only: the worker only refreshes the cached screenshot in
+memory. It never sends anything to the Grok Bot webhook. A help request is only
+sent when the user asks for help (or another caller calls ask_for_help).
 """
 
 from __future__ import annotations
@@ -17,10 +21,12 @@ import threading
 import time
 from typing import Any, Callable
 
-from grok_game_helper.capture import HELP_MAX_WIDTH, CaptureError, resize_image
+from grok_game_helper.capture import HELP_JPEG_QUALITY, HELP_MAX_WIDTH, CaptureError, resize_image
 
 LIVE_MAX_WIDTH = HELP_MAX_WIDTH
-LIVE_JPEG_QUALITY = 78
+# Cached frames are what Ask for Help sends when they are fresh, so they use
+# the same quality as a fresh help screenshot.
+LIVE_JPEG_QUALITY = HELP_JPEG_QUALITY
 DEFAULT_INTERVAL_MS = 1000
 MIN_INTERVAL_MS = 250
 MAX_INTERVAL_MS = 10000

@@ -285,4 +285,6 @@ def test_hud_question_captures_on_worker_before_send():
     assert capture_at < send_at
     assert "threading.Thread" in source
     assert "show_window" not in source
-    assert "thinking" in source
+    # Runtime sets HUD thinking only after the help lock is acquired, so a
+    # busy reply cannot overwrite the in-flight question.
+    assert "hud.thinking" not in source

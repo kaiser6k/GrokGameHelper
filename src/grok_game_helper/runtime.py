@@ -284,6 +284,7 @@ class HelperRuntime:
         data: bytes | None = None
         media = "image/jpeg"
         cached = False
+        frame: dict[str, Any] | None = None
         if use_cache:
             frame = self.frames.get_fresh(DEFAULT_MAX_AGE_MS)
             if frame is not None:
@@ -298,29 +299,74 @@ class HelperRuntime:
             )
         status = self.status_payload()
         game_context = self.game_context_for("", status)
-        if game_context is None and cached:
-            game_context = self._game_context_from_cached_frame(status)
-        return {
+        if game_context is None and frame is not None:
+            # Use the metadata of the frame actually sent, not a later cache update.
+            game_context = self._game_context_from_frame("", status, frame)
+        snapshot: dict[str, Any] = {
             "image_bytes": data,
             "media_type": media,
             "status": status,
             "cached": cached,
             "game_context": game_context,
         }
+        if frame is not None:
+            snapshot["cached_frame"] = {
+                "detected_game": frame.get("detected_game"),
+                "captured_game": frame.get("captured_game", frame.get("detected_game")),
+                "active_window": frame.get("active_window") or "",
+            }
+        return snapshot
 
-    def _game_context_from_cached_frame(self, status: dict[str, Any]) -> dict[str, Any] | None:
-        """Use the game the live frame buffer saw, if the current status did not name one."""
-        try:
-            meta = self.frames.latest_metadata()
-        except Exception:
-            return None
-        game = meta.get("detected_game") if isinstance(meta, dict) else None
+    def _game_context_from_frame(
+        self,
+        question: str,
+        status: dict[str, Any],
+        frame: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Use the game stored with a specific cached frame."""
+        game = None
+        if isinstance(frame, dict):
+            captured = frame.get("captured_game")
+            detected = frame.get("detected_game")
+            if isinstance(captured, dict):
+                game = captured
+            elif isinstance(detected, dict):
+                game = detected
         if not isinstance(game, dict) or game.get("id") != "mtga":
             return None
         merged = dict(status or {})
         merged["detected_game"] = game
-        merged["active_window_title"] = str(meta.get("active_window") or merged.get("active_window_title") or "")
-        return self.game_context_for("", merged)
+        merged["active_window_title"] = str(frame.get("active_window") or merged.get("active_window_title") or "")
+        return self.game_context_for(question, merged)
+
+    def _game_context_for_help(self, question: str, snapshot: dict[str, Any]) -> dict[str, Any] | None:
+        """Attach MTG Arena cards named in the real question.
+
+        The screenshot is often taken before the helper window or HUD takes
+        focus. Snapshot context is built with an empty question, so a fallback
+        must rebuild cards from the question the user actually asked.
+        """
+        status = snapshot.get("status") if isinstance(snapshot.get("status"), dict) else {}
+        context = self.game_context_for(question, status)
+        if context is not None:
+            return context
+
+        saved = snapshot.get("game_context")
+        if isinstance(saved, dict) and saved.get("game") == "mtga":
+            merged = dict(status)
+            merged["detected_game"] = {
+                "id": "mtga",
+                "name": saved.get("game_name") or "",
+                "label": "MTGA",
+            }
+            rebuilt = self.game_context_for(question, merged)
+            if rebuilt is not None:
+                return rebuilt
+
+        cached_frame = snapshot.get("cached_frame")
+        if isinstance(cached_frame, dict):
+            return self._game_context_from_frame(question, status, cached_frame)
+        return None
 
     def game_context_for(self, question: str, status: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """When MTG Arena is active, attach summaries of cards named in the question."""
@@ -365,10 +411,7 @@ class HelperRuntime:
         if snapshot is None:
             snapshot = self.capture_help_snapshot()
         status = snapshot["status"]
-        game_context = self.game_context_for(question, status)
-        if not game_context and isinstance(snapshot.get("game_context"), dict):
-            # Keep the MTG Arena context captured with the screenshot (fresh or cached).
-            game_context = snapshot["game_context"]
+        game_context = self._game_context_for_help(question, snapshot)
         if hasattr(self, "hud"):
             self.hud.thinking(question)
         result = send_help_request(

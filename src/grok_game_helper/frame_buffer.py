@@ -96,6 +96,11 @@ class FrameBuffer:
             title = self.title_provider() or ""
         except Exception:
             title = ""
+        game = None
+        try:
+            game = self.game_detector(title)
+        except Exception:
+            game = None
         with self._lock:
             previous = self._frame
             self.captures += 1
@@ -104,16 +109,14 @@ class FrameBuffer:
                 frame = dict(previous)
                 frame["captured_at"] = self.clock()
                 frame["active_window"] = title
+                frame["detected_game"] = game
+                # Keep the game from the last encode: the screenshot pixels did not change.
+                frame.setdefault("captured_game", previous.get("captured_game", previous.get("detected_game")))
                 frame["reused_encoding"] = True
                 self._frame = frame
                 return dict(frame)
         out = io.BytesIO()
         small.save(out, format="JPEG", quality=self.quality)
-        game = None
-        try:
-            game = self.game_detector(title)
-        except Exception:
-            game = None
         frame = {
             "jpeg": out.getvalue(),
             "hash": digest,
@@ -122,6 +125,7 @@ class FrameBuffer:
             "height": small.height,
             "active_window": title,
             "detected_game": game,
+            "captured_game": game,
             "reused_encoding": False,
         }
         with self._lock:

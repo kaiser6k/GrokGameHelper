@@ -16,6 +16,7 @@ from PIL import Image
 from grok_game_helper import webhook
 from grok_game_helper.capture import HELP_JPEG_QUALITY, HELP_MAX_WIDTH, StaticCapturer
 from grok_game_helper.frame_buffer import LIVE_JPEG_QUALITY, LIVE_MAX_WIDTH, FrameBuffer
+from grok_game_helper.games import detect_game
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "grok_game_helper"
 
@@ -333,3 +334,170 @@ def test_no_game_context_for_other_games(runtime, monkeypatch):
     seen = _record_send(monkeypatch)
     runtime.ask_for_help("help")
     assert seen[-1]["game_context"] is None
+
+
+def _card_names(context: dict | None) -> list[str]:
+    if not context:
+        return []
+    return [card["name"] for card in context.get("cards") or []]
+
+
+def _follow_runtime_title(runtime) -> None:
+    """Keep Live Watch metadata on the same window title the runtime reports."""
+    runtime.frames.title_provider = lambda: runtime.title_provider()
+
+
+def test_fallback_rebuilds_cards_from_the_real_question(runtime, monkeypatch):
+    runtime.title_provider = lambda: "Magic: The Gathering Arena"
+    runtime.capturer = _WideCapturer()
+    snapshot = runtime.capture_help_snapshot(use_cache=False)
+    assert snapshot["game_context"]["game"] == "mtga"
+    assert snapshot["game_context"]["cards"] == []
+    # Helper window takes focus before the send, so current status is no longer MTGA.
+    runtime.title_provider = lambda: "Grok Game Helper"
+    runtime.process_provider = lambda: ""
+    snapshot["status"] = dict(snapshot["status"], active_window_title="Grok Game Helper", detected_game=None)
+    seen = _record_send(monkeypatch)
+    runtime.ask_for_help("What does Academy Drake do?", snapshot=snapshot)
+    context = seen[-1]["game_context"]
+    assert context is not None
+    assert context["game"] == "mtga"
+    assert "Academy Drake" in _card_names(context)
+
+
+def test_cached_frame_fallback_attaches_cards_named_in_the_question(runtime, monkeypatch):
+    runtime.title_provider = lambda: "Magic: The Gathering Arena"
+    _follow_runtime_title(runtime)
+    wide = _WideCapturer()
+    runtime.capturer = wide
+    runtime.frames.capturer = wide
+    runtime.frames.capture_now()
+    # Snapshot happens after the HUD or helper window is already focused.
+    runtime.title_provider = lambda: "Grok Game Helper"
+    runtime.process_provider = lambda: ""
+    snapshot = runtime.capture_help_snapshot()
+    assert snapshot["cached"] is True
+    assert snapshot["status"]["detected_game"] is None
+    assert snapshot["game_context"]["game"] == "mtga"
+    seen = _record_send(monkeypatch)
+    runtime.ask_for_help("What does Academy Drake do?", snapshot=snapshot)
+    context = seen[-1]["game_context"]
+    assert context is not None
+    assert context["game"] == "mtga"
+    assert "Academy Drake" in _card_names(context)
+
+
+def test_ask_for_help_without_snapshot_keeps_cards_after_focus_switch(runtime, monkeypatch):
+    runtime.title_provider = lambda: "Magic: The Gathering Arena"
+    _follow_runtime_title(runtime)
+    wide = _WideCapturer()
+    runtime.capturer = wide
+    runtime.frames.capturer = wide
+    runtime.frames.capture_now()
+    runtime.title_provider = lambda: "Grok Game Helper"
+    runtime.process_provider = lambda: ""
+    seen = _record_send(monkeypatch)
+    runtime.ask_for_help("What does Academy Drake do?")
+    context = seen[-1]["game_context"]
+    assert context is not None
+    assert context["game"] == "mtga"
+    assert "Academy Drake" in _card_names(context)
+
+
+def test_cached_help_uses_the_frame_that_was_sent_not_later_metadata(runtime, monkeypatch):
+    runtime.title_provider = lambda: "Magic: The Gathering Arena"
+    _follow_runtime_title(runtime)
+    wide = _WideCapturer()
+    runtime.capturer = wide
+    runtime.frames.capturer = wide
+    runtime.frames.capture_now()
+    runtime.title_provider = lambda: "Grok Game Helper"
+    runtime.process_provider = lambda: ""
+
+    real_get_fresh = runtime.frames.get_fresh
+
+    def get_fresh_then_replace_latest(max_age_ms=1000):
+        frame = real_get_fresh(max_age_ms)
+        # A later Live Watch tick can replace the cache after this frame was chosen.
+        if runtime.frames._frame is not None:
+            runtime.frames._frame = dict(runtime.frames._frame)
+            runtime.frames._frame["detected_game"] = None
+            runtime.frames._frame["active_window"] = "Notepad"
+        return frame
+
+    monkeypatch.setattr(runtime.frames, "get_fresh", get_fresh_then_replace_latest)
+    snapshot = runtime.capture_help_snapshot()
+    assert snapshot["cached"] is True
+    assert snapshot["game_context"] is not None
+    assert snapshot["game_context"]["game"] == "mtga"
+    assert snapshot["cached_frame"]["detected_game"]["id"] == "mtga"
+    seen = _record_send(monkeypatch)
+    runtime.ask_for_help("What does Academy Drake do?", snapshot=snapshot)
+    context = seen[-1]["game_context"]
+    assert context["game"] == "mtga"
+    assert "Academy Drake" in _card_names(context)
+
+
+def test_unchanged_pixels_refresh_detected_game_when_window_changes():
+    titles = {"value": "Magic: The Gathering Arena"}
+    capturer = _WideCapturer()
+    buf = FrameBuffer(
+        capturer,
+        lambda: titles["value"],
+        lambda title: detect_game(title, ""),
+    )
+    first = buf.capture_now()
+    assert first["detected_game"]["id"] == "mtga"
+    titles["value"] = "Notepad"
+    second = buf.capture_now()
+    assert second["reused_encoding"] is True
+    assert second["active_window"] == "Notepad"
+    assert second["detected_game"] is None
+    assert second["captured_game"]["id"] == "mtga"
+    assert buf.latest_metadata()["detected_game"] is None
+
+
+def test_help_keeps_mtga_cards_after_live_tick_with_helper_focused(runtime, monkeypatch):
+    runtime.title_provider = lambda: "Magic: The Gathering Arena"
+    _follow_runtime_title(runtime)
+    wide = _WideCapturer()
+    runtime.capturer = wide
+    runtime.frames.capturer = wide
+    runtime.frames.capture_now()
+    runtime.title_provider = lambda: "Grok Game Helper"
+    runtime.process_provider = lambda: ""
+    reused = runtime.frames.capture_now()
+    assert reused["reused_encoding"] is True
+    assert reused["detected_game"] is None
+    assert reused["captured_game"]["id"] == "mtga"
+    seen = _record_send(monkeypatch)
+    runtime.ask_for_help("What does Academy Drake do?")
+    context = seen[-1]["game_context"]
+    assert context is not None
+    assert context["game"] == "mtga"
+    assert "Academy Drake" in _card_names(context)
+
+
+def test_busy_help_does_not_replace_the_in_flight_hud_question(runtime, monkeypatch):
+    runtime.settings["webhook_url"] = "https://example.invalid/hook"
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_send(**kwargs):
+        started.set()
+        assert release.wait(5)
+        return {"ok": True, "sent": True, "saved": False, "message": "Sent to Grok Bot.", "reply": "Play a land."}
+
+    monkeypatch.setattr("grok_game_helper.runtime.send_help_request", fake_send)
+    thread = threading.Thread(target=lambda: runtime.ask_for_help("What does Academy Drake do?"))
+    thread.start()
+    try:
+        assert started.wait(5)
+        busy = runtime.ask_for_help("second question")
+        assert busy["busy"] is True
+        snap = runtime.hud.snapshot()
+        assert snap["status"] == "thinking"
+        assert snap["question"] == "What does Academy Drake do?"
+    finally:
+        release.set()
+        thread.join(5)
